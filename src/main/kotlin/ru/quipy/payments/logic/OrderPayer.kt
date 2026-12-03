@@ -1,5 +1,6 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.MeterRegistry
 import jakarta.annotation.PreDestroy
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
@@ -9,7 +10,7 @@ import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.UUID
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -22,6 +23,7 @@ class OrderPayer(
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
     private val paymentService: PaymentService,
     paymentAccountProperties: List<PaymentAccountProperties>,
+    metrics: MeterRegistry,
     @Value("\${payment.admission.processing-reserve-factor:2.2}") processingReserveFactor: Double = 2.2,
     @Value("\${payment.admission.dispatch-reserve-ms:100}") private val dispatchReserveMs: Long = 100,
 ) {
@@ -33,19 +35,23 @@ class OrderPayer(
     private val capacity = minOf(rate.toDouble(), parallelism * 1000.0 / processingMs)
     private val executor = ThreadPoolExecutor(
         parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(8_000), NamedThreadFactory("payment"),
+        ArrayBlockingQueue(ceil(capacity).toInt().coerceIn(1, 512)), NamedThreadFactory("payment"),
     )
-    private val admissionWindow = NonBlockingOngoingWindow(parallelism + 8_000)
+    private val admissionWindow = NonBlockingOngoingWindow(parallelism + ceil(capacity).toInt().coerceIn(1, 512))
+    private val accepted = metrics.counter("payment_ingress", "outcome", "accepted")
+    private val rejected = metrics.counter("payment_ingress", "outcome", "rejected")
 
     init {
         require(processingReserveFactor.isFinite() && processingReserveFactor >= 1.0)
         require(dispatchReserveMs >= 0)
+        metrics.gauge("payment_queue_size", executor) { it.queue.size.toDouble() }
     }
 
     @Synchronized
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         val createdAt = now()
         if (deadline - createdAt <= processingReserveMs + dispatchReserveMs) {
+            rejected.increment()
             throw PaymentRejected(1)
         }
         val admission = admissionWindow.putIntoWindow()
@@ -59,6 +65,7 @@ class OrderPayer(
         if (admission is NonBlockingOngoingWindow.WindowResponse.Fail ||
             deadline - now() <= waitMs + processingReserveMs + dispatchReserveMs) {
             if (admission is NonBlockingOngoingWindow.WindowResponse.Success) admissionWindow.releaseWindow()
+            rejected.increment()
             throw PaymentRejected(retryAfter)
         }
         try {
@@ -75,8 +82,10 @@ class OrderPayer(
             }
         } catch (_: RejectedExecutionException) {
             admissionWindow.releaseWindow()
+            rejected.increment()
             throw PaymentRejected(retryAfter)
         }
+        accepted.increment()
         return createdAt
     }
 

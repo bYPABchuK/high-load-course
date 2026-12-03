@@ -3489,6 +3489,27 @@
           "refId": "B"
         }
       ]
+    },
+    {
+      "id": 99,
+      "type": "timeseries",
+      "title": "Payment queue and back pressure",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 15
+      },
+      "targets": [
+        {
+          "expr": "payment_queue_size",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(payment_ingress_total[30s])",
+          "refId": "B"
+        }
+      ]
     }
   ],
   "preload": false,

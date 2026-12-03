@@ -6,7 +6,7 @@ Content-Type: application/json
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "branch": "hw-03",
+  "branch": "hw-04",
   "accounts": "acc-5",
   "ratePerSecond": 2,
   "testCount": 100,
