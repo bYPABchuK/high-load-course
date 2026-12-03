@@ -1,13 +1,12 @@
-### Run test locally
+### Case 1 (restart the app with PAYMENT_ACCOUNTS=acc-3)
 POST http://localhost:1234/test/run
 Content-Type: application/json
 
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 1,
-  "testCount": 100,
-  "processingTimeMillis": 80000
+  "ratePerSecond": 11,
+  "testCount": 1200
 }
 
 ### Stop running test to save time and resources
