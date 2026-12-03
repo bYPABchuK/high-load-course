@@ -17,6 +17,7 @@ import java.io.IOException
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 // Advice: always treat time as a Duration
@@ -31,10 +32,12 @@ class PaymentExternalSystemAdapterImpl(
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
         .followRedirects(false)
-        .readTimeout(Duration.ofSeconds(60))
+        .readTimeout(Duration.ZERO)
         .build()
+    private val dispatched = metrics.counter("payment_provider_requests")
     private val current = AtomicInteger()
     private val peak = AtomicInteger()
+    private val averageMs = properties.averageProcessingTime.toMillis().coerceAtLeast(1)
     private val rateLimiter: SlidingWindowRateLimiter
 
     init {
@@ -43,6 +46,7 @@ class PaymentExternalSystemAdapterImpl(
         metrics.gauge("payment_provider_inflight", current)
         metrics.gauge("payment_provider_peak_inflight", peak)
         metrics.gauge("payment_provider_window_limit", this) { it.properties.parallelRequests.toDouble() }
+        metrics.gauge("payment_provider_rate_limit", this) { it.properties.rateLimitPerSec.toDouble() }
     }
 
     override fun price() = properties.price
@@ -72,12 +76,12 @@ class PaymentExternalSystemAdapterImpl(
     private val ongoingWindow = NonBlockingOngoingWindow(properties.parallelRequests)
 
     private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
-        val latestStart = deadline
+        val latestStart = deadline - averageMs
         while (now() < latestStart) {
             if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
                 try {
                     while (now() < latestStart) {
-                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount)
+                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline)
                         Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
                     }
                     return Outcome(false, "Deadline exceeded before dispatch")
@@ -90,7 +94,9 @@ class PaymentExternalSystemAdapterImpl(
         return Outcome(false, "Deadline exceeded before dispatch")
     }
 
-    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int): Outcome {
+    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
+        val remainingMs = deadline - now()
+        if (remainingMs <= averageMs) return Outcome(false, "Deadline exceeded before dispatch")
         val request = Request.Builder()
             .url(endpoint.newBuilder()
                 .addQueryParameter("serviceName", properties.serviceName)
@@ -99,13 +105,16 @@ class PaymentExternalSystemAdapterImpl(
                 .addQueryParameter("transactionId", transactionId.toString())
                 .addQueryParameter("paymentId", paymentId.toString())
                 .addQueryParameter("amount", amount.toString())
+                .addQueryParameter("timeout", Duration.ofMillis(remainingMs).toString())
                 .build())
             .post(emptyBody)
             .build()
+        dispatched.increment()
         val inFlight = current.incrementAndGet()
         peak.accumulateAndGet(inFlight, ::maxOf)
         return try {
             val call = client.newCall(request)
+            call.timeout().timeout(remainingMs, TimeUnit.MILLISECONDS)
             call.execute().use(::readOutcome)
         } catch (e: IOException) {
             Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")

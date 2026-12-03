@@ -1,3 +1,15 @@
+### Case 3 (start the app with PAYMENT_ACCOUNTS=acc-5)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 2,
+  "testCount": 500,
+  "processingTimeMillis": 60000
+}
+
 ### Case 2 (start the app with PAYMENT_ACCOUNTS=acc-5)
 POST http://localhost:1234/test/run
 Content-Type: application/json
@@ -10,7 +22,7 @@ Content-Type: application/json
   "processingTimeMillis": 60000
 }
 
-### Case 1 regression (restart the app with PAYMENT_ACCOUNTS=acc-3)
+### Case 1 (start the app with PAYMENT_ACCOUNTS=acc-3)
 POST http://localhost:1234/test/run
 Content-Type: application/json
 

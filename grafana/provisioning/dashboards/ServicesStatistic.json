@@ -3468,6 +3468,27 @@
       ],
       "title": "Jetty Statistics",
       "type": "row"
+    },
+    {
+      "id": 98,
+      "type": "timeseries",
+      "title": "Payment dispatch rate and account limit",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 7
+      },
+      "targets": [
+        {
+          "expr": "rate(payment_provider_requests_total[30s])",
+          "refId": "A"
+        },
+        {
+          "expr": "payment_provider_rate_limit",
+          "refId": "B"
+        }
+      ]
     }
   ],
   "preload": false,
