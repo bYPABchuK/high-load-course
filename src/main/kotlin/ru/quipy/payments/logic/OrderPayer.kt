@@ -35,9 +35,9 @@ class OrderPayer(
     private val capacity = minOf(rate.toDouble(), parallelism * 1000.0 / processingMs)
     private val executor = ThreadPoolExecutor(
         parallelism, parallelism, 0L, TimeUnit.MILLISECONDS,
-        ArrayBlockingQueue(ceil(capacity).toInt().coerceIn(1, 512)), NamedThreadFactory("payment"),
+        ArrayBlockingQueue(512), NamedThreadFactory("payment"),
     )
-    private val admissionWindow = NonBlockingOngoingWindow(parallelism + ceil(capacity).toInt().coerceIn(1, 512))
+    private val admissionWindow = NonBlockingOngoingWindow(parallelism + 512)
     private val accepted = metrics.counter("payment_ingress", "outcome", "accepted")
     private val rejected = metrics.counter("payment_ingress", "outcome", "rejected")
 
