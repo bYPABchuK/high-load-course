@@ -3510,6 +3510,23 @@
           "refId": "B"
         }
       ]
+    },
+    {
+      "id": 100,
+      "type": "timeseries",
+      "title": "Payment retry attempts",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      },
+      "targets": [
+        {
+          "expr": "rate(payment_retries_total[30s])",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "preload": false,

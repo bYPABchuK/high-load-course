@@ -16,6 +16,9 @@ import ru.quipy.payments.api.PaymentAggregate
 import java.io.IOException
 import org.slf4j.LoggerFactory
 import java.time.Duration
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -32,9 +35,17 @@ class PaymentExternalSystemAdapterImpl(
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
         .followRedirects(false)
+        .addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.code == 503 && response.header("Retry-After") == "0") {
+                response.use { throw ExplicitRetry(readOutcome(it)) }
+            }
+            response
+        }
         .readTimeout(Duration.ZERO)
         .build()
-    private val dispatched = metrics.counter("payment_provider_requests")
+    private val started = metrics.counter("payment_provider_requests")
+    private val retries = metrics.counter("payment_retries")
     private val current = AtomicInteger()
     private val peak = AtomicInteger()
     private val averageMs = properties.averageProcessingTime.toMillis().coerceAtLeast(1)
@@ -56,32 +67,51 @@ class PaymentExternalSystemAdapterImpl(
     override fun name() = properties.accountName
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        logger.warn("[${properties.accountName}] Submitting payment request for payment $paymentId")
-        val transactionId = UUID.randomUUID()
-        val submittedAt = now()
-        // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-        // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-        paymentESService.update(paymentId) {
-            it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
+        repeat(MAX_ATTEMPTS) { attempt ->
+            val transactionId = UUID.randomUUID()
+            val submittedAt = now()
+            if (deadline - submittedAt <= averageMs) {
+                if (attempt == 0) recordExpired(paymentId, transactionId, paymentStartedAt, submittedAt)
+                return
+            }
+
+            // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
+            // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
+            paymentESService.update(paymentId) {
+                it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
+            }
+            val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, attempt > 0)
+            logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
+            // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
+            // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
+            paymentESService.update(paymentId) {
+                it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
+            }
+
+            val delayMs = outcome.retryDelayMs ?: return
+            if (attempt + 1 >= MAX_ATTEMPTS || deadline - now() - averageMs <= delayMs) return
+            Thread.sleep(delayMs)
         }
-        val outcome = dispatchProvider(paymentId, transactionId, amount, deadline)
-        logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
-        // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-        // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
+    }
+
+    private fun recordExpired(paymentId: UUID, transactionId: UUID, paymentStartedAt: Long, timestamp: Long) {
         paymentESService.update(paymentId) {
-            it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
+            it.logSubmission(false, transactionId, timestamp, Duration.ofMillis(timestamp - paymentStartedAt))
+        }
+        paymentESService.update(paymentId) {
+            it.logProcessing(false, now(), transactionId, reason = "Deadline exceeded in queue")
         }
     }
 
     private val ongoingWindow = NonBlockingOngoingWindow(properties.parallelRequests)
 
-    private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
+    private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean): Outcome {
         val latestStart = deadline - averageMs
         while (now() < latestStart) {
             if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
                 try {
                     while (now() < latestStart) {
-                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline)
+                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline, retry)
                         Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
                     }
                     return Outcome(false, "Deadline exceeded before dispatch")
@@ -94,9 +124,10 @@ class PaymentExternalSystemAdapterImpl(
         return Outcome(false, "Deadline exceeded before dispatch")
     }
 
-    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
+    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean): Outcome {
         val remainingMs = deadline - now()
         if (remainingMs <= averageMs) return Outcome(false, "Deadline exceeded before dispatch")
+        val timeoutMs = remainingMs
         val request = Request.Builder()
             .url(endpoint.newBuilder()
                 .addQueryParameter("serviceName", properties.serviceName)
@@ -105,19 +136,20 @@ class PaymentExternalSystemAdapterImpl(
                 .addQueryParameter("transactionId", transactionId.toString())
                 .addQueryParameter("paymentId", paymentId.toString())
                 .addQueryParameter("amount", amount.toString())
-                .addQueryParameter("timeout", Duration.ofMillis(remainingMs).toString())
+                .addQueryParameter("timeout", Duration.ofMillis(timeoutMs).toString())
                 .build())
             .post(emptyBody)
             .build()
-        dispatched.increment()
         val inFlight = current.incrementAndGet()
         peak.accumulateAndGet(inFlight, ::maxOf)
+        started.increment()
+        if (retry) retries.increment()
         return try {
             val call = client.newCall(request)
-            call.timeout().timeout(remainingMs, TimeUnit.MILLISECONDS)
+            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
             call.execute().use(::readOutcome)
         } catch (e: IOException) {
-            Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
+            (e as? ExplicitRetry)?.outcome ?: Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
         } finally {
             current.decrementAndGet()
         }
@@ -131,13 +163,31 @@ class PaymentExternalSystemAdapterImpl(
             null
         }
         if (response.isSuccessful && body?.result == true) return Outcome(true, body.message)
-        return Outcome(false, body?.message ?: "Provider HTTP ${response.code}")
+        val retryable = response.code in retryableStatuses ||
+            (response.isSuccessful && body?.result == false && body.message == "Temporary error")
+        val delayMs = if (retryable) retryAfter(response.header("Retry-After")) ?: 100L else null
+        return Outcome(false, body?.message ?: "Provider HTTP ${response.code}", delayMs)
     }
 
-    private data class Outcome(val success: Boolean, val reason: String?)
+    private fun retryAfter(header: String?): Long? {
+        val value = header?.trim() ?: return null
+        value.toLongOrNull()?.let { return TimeUnit.SECONDS.toMillis(it.coerceAtLeast(0)) }
+        return try {
+            (ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli() - now())
+                .coerceAtLeast(0)
+        } catch (_: DateTimeParseException) {
+            null
+        }
+    }
+
+    private data class Outcome(val success: Boolean, val reason: String?, val retryDelayMs: Long? = null)
+
+    private class ExplicitRetry(val outcome: Outcome) : IOException()
 
     companion object {
         private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
+        private const val MAX_ATTEMPTS = 5
+        private val retryableStatuses = setOf(429, 500, 502, 503, 504)
         private val emptyBody = ByteArray(0).toRequestBody(null)
         private val mapper = ObjectMapper().registerKotlinModule()
     }
