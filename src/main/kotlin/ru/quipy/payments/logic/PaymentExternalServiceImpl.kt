@@ -1,94 +1,48 @@
 package ru.quipy.payments.logic
 
+import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import io.micrometer.core.instrument.MeterRegistry
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody
-import org.slf4j.LoggerFactory
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import ru.quipy.common.utils.SlidingWindowRateLimiter
+import ru.quipy.common.utils.NonBlockingOngoingWindow
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import java.net.SocketTimeoutException
+import java.io.IOException
+import org.slf4j.LoggerFactory
 import java.time.Duration
-import java.util.*
-
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 // Advice: always treat time as a Duration
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
-    private val paymentProviderHostPort: String,
+    paymentProviderHostPort: String,
     private val token: String,
+    metrics: MeterRegistry,
 ) : PaymentExternalSystemAdapter {
+    private val endpoint = "http://$paymentProviderHostPort/external/process".toHttpUrl()
+    private val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .readTimeout(Duration.ofSeconds(60))
+        .build()
+    private val current = AtomicInteger()
+    private val peak = AtomicInteger()
+    private val rateLimiter: SlidingWindowRateLimiter
 
-    companion object {
-        val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
-
-        val emptyBody = RequestBody.create(null, ByteArray(0))
-        val mapper = ObjectMapper().registerKotlinModule()
-    }
-
-    private val serviceName = properties.serviceName
-    private val accountName = properties.accountName
-    private val requestAverageProcessingTime = properties.averageProcessingTime
-    private val rateLimitPerSec = properties.rateLimitPerSec
-    private val parallelRequests = properties.parallelRequests
-
-    private val client = OkHttpClient.Builder().build()
-
-    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        logger.warn("[$accountName] Submitting payment request for payment $paymentId")
-
-        val transactionId = UUID.randomUUID()
-
-        // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-        // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-        paymentESService.update(paymentId) {
-            it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-        }
-
-        logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
-
-        try {
-            val request = Request.Builder().run {
-                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
-                post(emptyBody)
-            }.build()
-
-            client.newCall(request).execute().use { response ->
-                val body = try {
-                    mapper.readValue(response.body?.string(), ExternalSysResponse::class.java)
-                } catch (e: Exception) {
-                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: ${response.body?.string()}")
-                    ExternalSysResponse(transactionId.toString(), paymentId.toString(),false, e.message)
-                }
-
-                logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-
-                // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-                // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
-                paymentESService.update(paymentId) {
-                    it.logProcessing(body.result, now(), transactionId, reason = body.message)
-                }
-            }
-        } catch (e: Exception) {
-            when (e) {
-                is SocketTimeoutException -> {
-                    logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                    }
-                }
-
-                else -> {
-                    logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = e.message)
-                    }
-                }
-            }
-        }
+    init {
+        require(properties.rateLimitPerSec > 0 && properties.parallelRequests > 0)
+        rateLimiter = SlidingWindowRateLimiter(properties.rateLimitPerSec.toLong(), Duration.ofSeconds(1))
+        metrics.gauge("payment_provider_inflight", current)
+        metrics.gauge("payment_provider_peak_inflight", peak)
+        metrics.gauge("payment_provider_window_limit", this) { it.properties.parallelRequests.toDouble() }
     }
 
     override fun price() = properties.price
@@ -97,6 +51,87 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun name() = properties.accountName
 
+    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+        logger.warn("[${properties.accountName}] Submitting payment request for payment $paymentId")
+        val transactionId = UUID.randomUUID()
+        val submittedAt = now()
+        // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
+        // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
+        paymentESService.update(paymentId) {
+            it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
+        }
+        val outcome = dispatchProvider(paymentId, transactionId, amount, deadline)
+        logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
+        // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
+        // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
+        paymentESService.update(paymentId) {
+            it.logProcessing(outcome.success, now(), transactionId, reason = outcome.reason)
+        }
+    }
+
+    private val ongoingWindow = NonBlockingOngoingWindow(properties.parallelRequests)
+
+    private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
+        val latestStart = deadline
+        while (now() < latestStart) {
+            if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
+                try {
+                    while (now() < latestStart) {
+                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount)
+                        Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
+                    }
+                    return Outcome(false, "Deadline exceeded before dispatch")
+                } finally {
+                    ongoingWindow.releaseWindow()
+                }
+            }
+            Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
+        }
+        return Outcome(false, "Deadline exceeded before dispatch")
+    }
+
+    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int): Outcome {
+        val request = Request.Builder()
+            .url(endpoint.newBuilder()
+                .addQueryParameter("serviceName", properties.serviceName)
+                .addQueryParameter("token", token)
+                .addQueryParameter("accountName", properties.accountName)
+                .addQueryParameter("transactionId", transactionId.toString())
+                .addQueryParameter("paymentId", paymentId.toString())
+                .addQueryParameter("amount", amount.toString())
+                .build())
+            .post(emptyBody)
+            .build()
+        val inFlight = current.incrementAndGet()
+        peak.accumulateAndGet(inFlight, ::maxOf)
+        return try {
+            val call = client.newCall(request)
+            call.execute().use(::readOutcome)
+        } catch (e: IOException) {
+            Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
+        } finally {
+            current.decrementAndGet()
+        }
+    }
+
+    private fun readOutcome(response: Response): Outcome {
+        val raw = response.body?.string()
+        val body = try {
+            raw?.let { mapper.readValue(it, ExternalSysResponse::class.java) }
+        } catch (_: JsonProcessingException) {
+            null
+        }
+        if (response.isSuccessful && body?.result == true) return Outcome(true, body.message)
+        return Outcome(false, body?.message ?: "Provider HTTP ${response.code}")
+    }
+
+    private data class Outcome(val success: Boolean, val reason: String?)
+
+    companion object {
+        private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
+        private val emptyBody = ByteArray(0).toRequestBody(null)
+        private val mapper = ObjectMapper().registerKotlinModule()
+    }
 }
 
-public fun now() = System.currentTimeMillis()
+fun now() = System.currentTimeMillis()

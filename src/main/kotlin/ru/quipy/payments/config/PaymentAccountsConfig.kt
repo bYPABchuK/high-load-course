@@ -6,6 +6,7 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import io.micrometer.core.instrument.MeterRegistry
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -58,7 +59,8 @@ class PaymentAccountsConfig {
     fun accountAdapters(
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         paymentAccountProperties: List<PaymentAccountProperties>,
+        metrics: MeterRegistry,
     ): List<PaymentExternalSystemAdapter> = paymentAccountProperties.map {
-        PaymentExternalSystemAdapterImpl(it, paymentService, paymentProviderHostPort, token)
+        PaymentExternalSystemAdapterImpl(it, paymentService, paymentProviderHostPort, token, metrics)
     }
 }
