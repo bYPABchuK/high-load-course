@@ -1,3 +1,15 @@
+### Case 6 (start the app with PAYMENT_ACCOUNTS=acc-8)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 7,
+  "testCount": 800,
+  "processingTimeMillis": 3500
+}
+
 ### Case 5.1 (start the app with PAYMENT_ACCOUNTS=acc-23)
 POST http://localhost:1234/test/run
 Content-Type: application/json
