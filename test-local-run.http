@@ -1,13 +1,86 @@
-### Run test locally
+### Case 5.1 (start the app with PAYMENT_ACCOUNTS=acc-23)
 POST http://localhost:1234/test/run
 Content-Type: application/json
 
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 1,
+  "ratePerSecond": 15,
+  "testCount": 3000,
+  "processingTimeMillis": 2500
+}
+
+### Case 5.2 (start the app with PAYMENT_ACCOUNTS=acc-23)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 11,
+  "testCount": 2200,
+  "processingTimeMillis": 13000,
+  "profile": "s_0.7_60"
+}
+
+### Case 5.3 (start the app with PAYMENT_ACCOUNTS=acc-23)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 3,
+  "testCount": 1050,
+  "processingTimeMillis": 26000,
+  "runits": 90
+}
+
+### Case 4 (start the app with PAYMENT_ACCOUNTS=acc-18)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 200,
+  "testCount": 6000,
+  "processingTimeMillis": 3000
+}
+
+### Case 3 (start the app with PAYMENT_ACCOUNTS=acc-5)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 2,
+  "testCount": 500,
+  "processingTimeMillis": 60000
+}
+
+### Case 2 (start the app with PAYMENT_ACCOUNTS=acc-5)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 2,
   "testCount": 100,
-  "processingTimeMillis": 80000
+  "processingTimeMillis": 60000
+}
+
+### Case 1 (start the app with PAYMENT_ACCOUNTS=acc-3)
+POST http://localhost:1234/test/run
+Content-Type: application/json
+
+{
+  "serviceName": "{{serviceName}}",
+  "token": "{{token}}",
+  "ratePerSecond": 11,
+  "testCount": 1200
 }
 
 ### Stop running test to save time and resources

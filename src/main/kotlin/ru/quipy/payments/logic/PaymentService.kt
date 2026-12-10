@@ -6,8 +6,13 @@ import java.util.*
 interface PaymentService {
     /**
      * Submit payment request to some external service.
+     * When supplied, beforeDispatch grants a rate permit immediately before each HTTP call.
+     * A false result must be recorded as failure without calling the provider.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun submitPaymentRequest(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        beforeDispatch: (() -> Boolean)? = null,
+    )
 }
 
 /**
@@ -17,7 +22,10 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun performPaymentAsync(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        beforeDispatch: (() -> Boolean)? = null,
+    )
 
     fun name(): String
 
