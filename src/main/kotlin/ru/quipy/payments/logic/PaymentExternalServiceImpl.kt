@@ -35,6 +35,11 @@ class PaymentExternalSystemAdapterImpl(
         .readTimeout(Duration.ZERO)
         .build()
     private val dispatched = metrics.counter("payment_provider_requests")
+    private val submissionRecording = metrics.timer("payment_submission_recording")
+    private val dispatchWaiting = metrics.timer("payment_dispatch_wait")
+    private val providerDuration = metrics.timer("payment_provider_duration")
+    private val dispatchBudget = metrics.summary("payment_dispatch_budget_ms")
+    private val expiredBeforeDispatch = metrics.counter("payment_expired_before_dispatch")
     private val current = AtomicInteger()
     private val peak = AtomicInteger()
     private val averageMs = properties.averageProcessingTime.toMillis().coerceAtLeast(1)
@@ -55,16 +60,22 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun name() = properties.accountName
 
-    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override fun performPaymentAsync(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        beforeDispatch: (() -> Boolean)?,
+    ) {
         logger.warn("[${properties.accountName}] Submitting payment request for payment $paymentId")
         val transactionId = UUID.randomUUID()
         val submittedAt = now()
         // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
         // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-        paymentESService.update(paymentId) {
-            it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
-        }
-        val outcome = dispatchProvider(paymentId, transactionId, amount, deadline)
+        submissionRecording.record(Runnable {
+            paymentESService.update(paymentId) {
+                it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
+            }
+        })
+        val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, beforeDispatch)
+        if (outcome.reason == "Deadline exceeded before dispatch") expiredBeforeDispatch.increment()
         logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
         // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
         // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
@@ -75,15 +86,30 @@ class PaymentExternalSystemAdapterImpl(
 
     private val ongoingWindow = NonBlockingOngoingWindow(properties.parallelRequests)
 
-    private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
+    private fun dispatchProvider(
+        paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long,
+        beforeDispatch: (() -> Boolean)?,
+    ): Outcome {
+        val waitingStartedAt = System.nanoTime()
         val latestStart = deadline - averageMs
         while (now() < latestStart) {
             if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
                 try {
+                    // Managed payments use the same rolling window as admission, after persistence.
+                    if (beforeDispatch != null) {
+                        val permitted = beforeDispatch()
+                        dispatchWaiting.record(System.nanoTime() - waitingStartedAt, TimeUnit.NANOSECONDS)
+                        return if (permitted) callProvider(paymentId, transactionId, amount, deadline)
+                        else Outcome(false, "Deadline exceeded before dispatch")
+                    }
                     while (now() < latestStart) {
-                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline)
+                        if (rateLimiter.tick()) {
+                            dispatchWaiting.record(System.nanoTime() - waitingStartedAt, TimeUnit.NANOSECONDS)
+                            return callProvider(paymentId, transactionId, amount, deadline)
+                        }
                         Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
                     }
+                    dispatchWaiting.record(System.nanoTime() - waitingStartedAt, TimeUnit.NANOSECONDS)
                     return Outcome(false, "Deadline exceeded before dispatch")
                 } finally {
                     ongoingWindow.releaseWindow()
@@ -91,12 +117,14 @@ class PaymentExternalSystemAdapterImpl(
             }
             Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
         }
+        dispatchWaiting.record(System.nanoTime() - waitingStartedAt, TimeUnit.NANOSECONDS)
         return Outcome(false, "Deadline exceeded before dispatch")
     }
 
     private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long): Outcome {
         val remainingMs = deadline - now()
         if (remainingMs <= averageMs) return Outcome(false, "Deadline exceeded before dispatch")
+        dispatchBudget.record(remainingMs.toDouble())
         val request = Request.Builder()
             .url(endpoint.newBuilder()
                 .addQueryParameter("serviceName", properties.serviceName)
@@ -112,6 +140,7 @@ class PaymentExternalSystemAdapterImpl(
         dispatched.increment()
         val inFlight = current.incrementAndGet()
         peak.accumulateAndGet(inFlight, ::maxOf)
+        val requestStartedAt = System.nanoTime()
         return try {
             val call = client.newCall(request)
             call.timeout().timeout(remainingMs, TimeUnit.MILLISECONDS)
@@ -119,6 +148,7 @@ class PaymentExternalSystemAdapterImpl(
         } catch (e: IOException) {
             Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
         } finally {
+            providerDuration.record(System.nanoTime() - requestStartedAt, TimeUnit.NANOSECONDS)
             current.decrementAndGet()
         }
     }
