@@ -46,6 +46,11 @@ class PaymentExternalSystemAdapterImpl(
         .build()
     private val started = metrics.counter("payment_provider_requests")
     private val retries = metrics.counter("payment_retries")
+    private val submissionRecording = metrics.timer("payment_submission_recording")
+    private val dispatchWaiting = metrics.timer("payment_dispatch_wait")
+    private val providerDuration = metrics.timer("payment_provider_duration")
+    private val dispatchBudget = metrics.summary("payment_dispatch_budget_ms")
+    private val expiredBeforeDispatch = metrics.counter("payment_expired_before_dispatch")
     private val current = AtomicInteger()
     private val peak = AtomicInteger()
     private val averageMs = properties.averageProcessingTime.toMillis().coerceAtLeast(1)
@@ -66,7 +71,10 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun name() = properties.accountName
 
-    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override fun performPaymentAsync(
+        paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
+        beforeDispatch: (() -> Boolean)?,
+    ) {
         repeat(MAX_ATTEMPTS) { attempt ->
             val transactionId = UUID.randomUUID()
             val submittedAt = now()
@@ -77,10 +85,13 @@ class PaymentExternalSystemAdapterImpl(
 
             // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
             // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-            paymentESService.update(paymentId) {
-                it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
-            }
-            val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, attempt > 0)
+            submissionRecording.record(Runnable {
+                paymentESService.update(paymentId) {
+                    it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
+                }
+            })
+            val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, attempt > 0, beforeDispatch)
+            if (outcome.reason == "Deadline exceeded before dispatch") expiredBeforeDispatch.increment()
             logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
             // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
             // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
@@ -105,28 +116,41 @@ class PaymentExternalSystemAdapterImpl(
 
     private val ongoingWindow = NonBlockingOngoingWindow(properties.parallelRequests)
 
-    private fun dispatchProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean): Outcome {
-        val latestStart = deadline - averageMs
-        while (now() < latestStart) {
-            if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
-                try {
-                    while (now() < latestStart) {
-                        if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline, retry)
-                        Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
+    private fun dispatchProvider(
+        paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean,
+        beforeDispatch: (() -> Boolean)?,
+    ): Outcome {
+        val waitingStartedAt = System.nanoTime()
+        try {
+            val latestStart = deadline - averageMs
+            while (now() < latestStart) {
+                if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
+                    try {
+                        if (beforeDispatch != null) {
+                            return if (beforeDispatch()) callProvider(paymentId, transactionId, amount, deadline, retry)
+                            else Outcome(false, "Deadline exceeded before dispatch")
+                        }
+                        while (now() < latestStart) {
+                            if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline, retry)
+                            Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
+                        }
+                        return Outcome(false, "Deadline exceeded before dispatch")
+                    } finally {
+                        ongoingWindow.releaseWindow()
                     }
-                    return Outcome(false, "Deadline exceeded before dispatch")
-                } finally {
-                    ongoingWindow.releaseWindow()
                 }
+                Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
             }
-            Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
+            return Outcome(false, "Deadline exceeded before dispatch")
+        } finally {
+            dispatchWaiting.record(System.nanoTime() - waitingStartedAt, TimeUnit.NANOSECONDS)
         }
-        return Outcome(false, "Deadline exceeded before dispatch")
     }
 
     private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean): Outcome {
         val remainingMs = deadline - now()
         if (remainingMs <= averageMs) return Outcome(false, "Deadline exceeded before dispatch")
+        dispatchBudget.record(remainingMs.toDouble())
         val timeoutMs = remainingMs
         val request = Request.Builder()
             .url(endpoint.newBuilder()
@@ -144,6 +168,7 @@ class PaymentExternalSystemAdapterImpl(
         peak.accumulateAndGet(inFlight, ::maxOf)
         started.increment()
         if (retry) retries.increment()
+        val requestStartedAt = System.nanoTime()
         return try {
             val call = client.newCall(request)
             call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
@@ -151,6 +176,7 @@ class PaymentExternalSystemAdapterImpl(
         } catch (e: IOException) {
             (e as? ExplicitRetry)?.outcome ?: Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
         } finally {
+            providerDuration.record(System.nanoTime() - requestStartedAt, TimeUnit.NANOSECONDS)
             current.decrementAndGet()
         }
     }
