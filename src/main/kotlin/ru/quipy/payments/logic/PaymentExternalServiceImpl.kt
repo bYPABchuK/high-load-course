@@ -45,7 +45,9 @@ class PaymentExternalSystemAdapterImpl(
         .readTimeout(Duration.ZERO)
         .build()
     private val started = metrics.counter("payment_provider_requests")
-    private val retries = metrics.counter("payment_retries")
+    private val retries = metrics.counter(
+        "payment_retries", "service", properties.serviceName, "accountName", properties.accountName,
+    )
     private val submissionRecording = metrics.timer("payment_submission_recording")
     private val dispatchWaiting = metrics.timer("payment_dispatch_wait")
     private val providerDuration = metrics.timer("payment_provider_duration")
