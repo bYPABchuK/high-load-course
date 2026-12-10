@@ -54,6 +54,7 @@ class PaymentExternalSystemAdapterImpl(
     private val current = AtomicInteger()
     private val peak = AtomicInteger()
     private val averageMs = properties.averageProcessingTime.toMillis().coerceAtLeast(1)
+    private val retryProcessingMs = (averageMs * 0.7).toLong().coerceAtLeast(1)
     private val rateLimiter: SlidingWindowRateLimiter
 
     init {
@@ -77,8 +78,9 @@ class PaymentExternalSystemAdapterImpl(
     ) {
         repeat(MAX_ATTEMPTS) { attempt ->
             val transactionId = UUID.randomUUID()
+            val processingMs = if (attempt == 0) averageMs else retryProcessingMs
             val submittedAt = now()
-            if (deadline - submittedAt <= averageMs) {
+            if (deadline - submittedAt <= processingMs) {
                 if (attempt == 0) recordExpired(paymentId, transactionId, paymentStartedAt, submittedAt)
                 return
             }
@@ -90,7 +92,7 @@ class PaymentExternalSystemAdapterImpl(
                     it.logSubmission(true, transactionId, submittedAt, Duration.ofMillis(submittedAt - paymentStartedAt))
                 }
             })
-            val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, attempt > 0, beforeDispatch)
+            val outcome = dispatchProvider(paymentId, transactionId, amount, deadline, attempt > 0, processingMs, beforeDispatch)
             if (outcome.reason == "Deadline exceeded before dispatch") expiredBeforeDispatch.increment()
             logger.warn("[${properties.accountName}] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${outcome.success}, message: ${outcome.reason}")
             // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
@@ -100,7 +102,7 @@ class PaymentExternalSystemAdapterImpl(
             }
 
             val delayMs = outcome.retryDelayMs ?: return
-            if (attempt + 1 >= MAX_ATTEMPTS || deadline - now() - averageMs <= delayMs) return
+            if (attempt + 1 >= MAX_ATTEMPTS || deadline - now() - retryProcessingMs <= delayMs) return
             Thread.sleep(delayMs)
         }
     }
@@ -118,20 +120,20 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun dispatchProvider(
         paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean,
-        beforeDispatch: (() -> Boolean)?,
+        processingMs: Long, beforeDispatch: (() -> Boolean)?,
     ): Outcome {
         val waitingStartedAt = System.nanoTime()
         try {
-            val latestStart = deadline - averageMs
+            val latestStart = deadline - processingMs
             while (now() < latestStart) {
                 if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success) {
                     try {
                         if (beforeDispatch != null) {
-                            return if (beforeDispatch()) callProvider(paymentId, transactionId, amount, deadline, retry)
+                            return if (beforeDispatch()) callProvider(paymentId, transactionId, amount, deadline, retry, processingMs)
                             else Outcome(false, "Deadline exceeded before dispatch")
                         }
                         while (now() < latestStart) {
-                            if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline, retry)
+                            if (rateLimiter.tick()) return callProvider(paymentId, transactionId, amount, deadline, retry, processingMs)
                             Thread.sleep(minOf(10L, (latestStart - now()).coerceAtLeast(1)))
                         }
                         return Outcome(false, "Deadline exceeded before dispatch")
@@ -147,11 +149,11 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean): Outcome {
+    private fun callProvider(paymentId: UUID, transactionId: UUID, amount: Int, deadline: Long, retry: Boolean, processingMs: Long): Outcome {
         val remainingMs = deadline - now()
-        if (remainingMs <= averageMs) return Outcome(false, "Deadline exceeded before dispatch")
+        if (remainingMs <= processingMs) return Outcome(false, "Deadline exceeded before dispatch")
         dispatchBudget.record(remainingMs.toDouble())
-        val timeoutMs = remainingMs
+        val timeoutMs = minOf(remainingMs, (averageMs * 2.2).toLong().coerceAtLeast(1))
         val request = Request.Builder()
             .url(endpoint.newBuilder()
                 .addQueryParameter("serviceName", properties.serviceName)
@@ -171,7 +173,7 @@ class PaymentExternalSystemAdapterImpl(
         val requestStartedAt = System.nanoTime()
         return try {
             val call = client.newCall(request)
-            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            call.timeout().timeout(remainingMs, TimeUnit.MILLISECONDS)
             call.execute().use(::readOutcome)
         } catch (e: IOException) {
             (e as? ExplicitRetry)?.outcome ?: Outcome(false, "Unknown provider outcome: ${e.javaClass.simpleName}")
@@ -190,9 +192,10 @@ class PaymentExternalSystemAdapterImpl(
         }
         if (response.isSuccessful && body?.result == true) return Outcome(true, body.message)
         val retryable = response.code in retryableStatuses ||
-            (response.isSuccessful && body?.result == false && body.message == "Temporary error")
+            (response.isSuccessful && body?.result == false && body.message in retryableMessages)
         val delayMs = if (retryable) retryAfter(response.header("Retry-After")) ?: 100L else null
-        return Outcome(false, body?.message ?: "Provider HTTP ${response.code}", delayMs)
+        val reason = if (response.isSuccessful) body?.message else "Provider HTTP ${response.code}: ${body?.message ?: response.message}"
+        return Outcome(false, reason, delayMs)
     }
 
     private fun retryAfter(header: String?): Long? {
@@ -213,7 +216,8 @@ class PaymentExternalSystemAdapterImpl(
     companion object {
         private val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
         private const val MAX_ATTEMPTS = 5
-        private val retryableStatuses = setOf(429, 500, 502, 503, 504)
+        private val retryableMessages = setOf("Temporary error", "Timeout")
+        private val retryableStatuses = setOf(408, 429, 500, 502, 503, 504)
         private val emptyBody = ByteArray(0).toRequestBody(null)
         private val mapper = ObjectMapper().registerKotlinModule()
     }

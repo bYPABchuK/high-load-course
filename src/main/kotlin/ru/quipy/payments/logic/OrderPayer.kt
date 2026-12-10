@@ -53,6 +53,8 @@ class OrderPayer(
     // null = awaiting dispatch; otherwise estimated completion (monotonic milliseconds).
     private val outstanding = linkedMapOf<UUID, Long?>()
     private var closed = false
+    private var nextRetryAt = 0L
+    private val capacity = minOf(rate.toDouble(), parallelism * 1000.0 / processingMs)
     private val accepted = metrics.counter("payment_ingress", "outcome", "accepted")
     private val rejected = metrics.counter("payment_ingress", "outcome", "rejected")
 
@@ -66,10 +68,14 @@ class OrderPayer(
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long = synchronized(lock) {
         val createdAt = now()
         val waitMs = predictedWaitMs(monotonicMs())
-        val retryAfter = ceil(maxOf(1L, waitMs) / 1000.0).toLong().coerceAtLeast(1)
+        fun retryAfter(): Long {
+            val scheduled = maxOf(createdAt + maxOf(1000L, waitMs), nextRetryAt)
+            nextRetryAt = scheduled + ceil(1000.0 / capacity).toLong()
+            return ceil((scheduled - createdAt) / 1000.0).toLong().coerceAtLeast(1)
+        }
         if (closed || deadline - createdAt <= waitMs + processingReserveMs + dispatchReserveMs) {
             rejected.increment()
-            throw PaymentRejected(retryAfter)
+            throw PaymentRejected(retryAfter())
         }
         check(outstanding.containsKey(paymentId) == false)
         outstanding[paymentId] = null
@@ -93,7 +99,7 @@ class OrderPayer(
         } catch (_: RejectedExecutionException) {
             outstanding.remove(paymentId)
             rejected.increment()
-            throw PaymentRejected(retryAfter)
+            throw PaymentRejected(retryAfter())
         }
         accepted.increment()
         createdAt
