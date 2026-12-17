@@ -9,9 +9,9 @@ interface PaymentService {
      * When supplied, beforeDispatch grants a rate permit immediately before each HTTP call.
      * A false result must be recorded as failure without calling the provider.
      */
-    fun submitPaymentRequest(
+    suspend fun submitPaymentRequest(
         paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
-        beforeDispatch: (() -> Boolean)? = null,
+        beforeDispatch: (suspend () -> Boolean)? = null,
     )
 }
 
@@ -22,9 +22,9 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(
+    suspend fun performPaymentAsync(
         paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long,
-        beforeDispatch: (() -> Boolean)? = null,
+        beforeDispatch: (suspend () -> Boolean)? = null,
     )
 
     fun name(): String
