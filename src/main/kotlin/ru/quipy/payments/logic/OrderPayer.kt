@@ -35,7 +35,7 @@ class OrderPayer(
     metrics: MeterRegistry,
     @Value("\${payment.admission.processing-reserve-factor:2.2}") processingReserveFactor: Double = 2.2,
     @Value("\${payment.admission.dispatch-reserve-ms:100}") private val dispatchReserveMs: Long = 100,
-    @Value("\${payment.admission.max-concurrent-payments:128}") maxConcurrentPayments: Int = 128,
+    @Value("\${payment.admission.max-concurrent-payments:12800}") maxConcurrentPayments: Int = 12_800,
     @Value("\${payment.admission.max-queue-size:512}") private val maxQueueSize: Int = 512,
     @Value("\${payment.admission.worker-threads:16}") workerThreads: Int = 16,
     @Value("\${payment.admission.fast-path:true}") private val fastPath: Boolean = true,
